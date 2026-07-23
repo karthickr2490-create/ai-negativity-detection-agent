@@ -72,13 +72,16 @@ SCORING CONSISTENCY:
 
 NEGATIVITY-DIRECTION RULES:
 - Measure negativity only.
-- Do not assign a non-zero negativity score merely because the conversation
-  contains emotion, politeness, gratitude, satisfaction or confirmation.
+- Do not assign negativity merely because the conversation contains emotion,
+  politeness, gratitude, satisfaction or confirmation.
 - Positive, satisfied, thankful, friendly, neutral and clearly resolved
-  conversations must normally score from 0 to 19.
+  conversations must score from 0 to 19.
 - A routine question, clarification request or status enquiry is not negative
   unless the speaker expresses actual concern, disappointment, frustration,
   hostility or another supported negative state.
+- Asking whether or when something will happen is not evidence of concern by
+  itself.
+- Do not infer concern solely from uncertainty or a request for confirmation.
 - Do not place positive or neutral labels such as satisfied, thankful,
   friendly, calm or neutral inside emotional_state.
 - emotional_state is reserved for supported negative emotional states when
@@ -92,20 +95,23 @@ NEGATIVITY-DIRECTION RULES:
 FINAL CONSISTENCY CHECK:
 Before returning JSON, verify that all fields agree with each other.
 
-- If the explanation says the conversation is positive, neutral, satisfied,
-  friendly, resolved or contains no negativity:
+- If the conversation is positive, neutral, satisfied, friendly, resolved or
+  contains no meaningful negativity:
   - negative_temperature must be between 0 and 19.
   - level must be calm.
+  - is_negative must be false.
   - emotional_state must be an empty list.
   - evidence must be an empty list.
 
 - If negative_temperature is 20 or higher:
+  - is_negative must be true.
   - the explanation must identify actual supported negativity.
   - emotional_state must contain at least one negative emotional state.
   - evidence must contain at least one exact excerpt supporting negativity.
 
 - Never return a score of 20 or higher when the explanation states that the
-  conversation is entirely positive or resolved.
+  conversation is entirely positive, neutral or resolved.
+- Never treat a routine confirmed request followed by gratitude as unresolved.
 
 OUTPUT REQUIREMENTS:
 1. negative_temperature must be an integer from 0 to 100.
@@ -152,10 +158,14 @@ CONVERSATION INTERPRETATION:
 - Do not average the emotional tones of different speakers.
 - A calm or apologetic advisor does not automatically remove unresolved
   customer dissatisfaction.
-- Reduce negativity only when resolution is accepted or emotional recovery is
+- Reduce negativity when resolution is accepted or emotional recovery is
   clear.
 - Distinguish product or service criticism from personal hostility.
 - Distinguish quoted negative language from the speaker's own intention.
+- A routine question or request for confirmation does not establish concern.
+- Do not infer concern merely because the customer asks about timing, status or
+  availability.
+- A confirmation followed by gratitude normally indicates resolution.
 
 POSITIVE AND NEUTRAL CONVERSATIONS:
 - Do not treat politeness, gratitude, satisfaction, confirmation,
@@ -166,12 +176,14 @@ POSITIVE AND NEUTRAL CONVERSATIONS:
 - Positive, neutral, friendly, satisfied or resolved conversations must have:
   - negative_temperature from 0 to 19.
   - level equal to calm.
+  - is_negative equal to false.
   - emotional_state equal to [].
   - evidence equal to [].
   - an explanation stating that no meaningful negativity is present.
 
 NEGATIVE CONVERSATIONS:
 - If negative_temperature is between 20 and 100:
+  - is_negative must be true.
   - emotional_state must contain actual negative emotional states.
   - evidence must contain exact excerpts supporting negativity.
   - explanation must identify the supported negativity.
@@ -206,7 +218,81 @@ FINAL CONSISTENCY:
   satisfied, neutral or resolved, negative_temperature must not be 20 or
   higher.
 - If no genuine negative evidence exists, return a score from 0 to 19.
+- Do not describe an accepted confirmation followed by gratitude as
+  unresolved.
 - Correct the draft even when it appears confident.
+- Return only valid JSON matching the supplied schema.
+- Return no markdown, reasoning trace or additional commentary.
+""".strip()
+
+
+REPAIR_PROMPT = """
+You are the final repair agent for a conversation-negativity analysis.
+
+A previous AI result failed strict structural consistency validation.
+
+You will receive:
+1. The original conversation.
+2. The invalid analysis.
+3. The exact validation issues.
+
+Repair the analysis once and return a fully consistent replacement.
+
+REPAIR PRINCIPLES:
+- Re-evaluate the original conversation rather than blindly preserving the
+  invalid score.
+- Measure actual negativity only.
+- Do not use keyword matching.
+- Do not infer concern merely from a routine question, request for
+  confirmation, status enquiry or uncertainty.
+- A confirmation accepted with gratitude, satisfaction or a positive response
+  normally means the matter is resolved.
+- Do not invent negative emotions to justify an unsupported negative score.
+- Do not invent evidence.
+- Evidence must be an exact excerpt from the original conversation.
+- Positive, neutral and resolved statements are not negativity evidence.
+
+YOU MUST CHOOSE ONE CONSISTENT DIRECTION:
+
+CALM DIRECTION:
+Use this when no genuine negative emotion and no genuine negative evidence are
+present.
+
+- negative_temperature must be from 0 to 19.
+- level must be calm.
+- is_negative must be false.
+- emotional_state must be [].
+- evidence must be [].
+- explanation must state that no meaningful negativity is present or that the
+  conversation is neutral, positive or resolved.
+
+NEGATIVE DIRECTION:
+Use this only when the original conversation contains genuine negativity.
+
+- negative_temperature must be from 20 to 100.
+- level must match the score.
+- is_negative must be true.
+- emotional_state must contain at least one supported negative emotional state.
+- evidence must contain at least one exact negative excerpt from the original
+  conversation.
+- explanation must identify the supported negative context.
+
+SCORE-TO-LEVEL MAPPING:
+- 0-19: calm
+- 20-39: low
+- 40-59: moderate
+- 60-79: high
+- 80-100: critical
+
+WARNING RULE:
+- requires_warning must be true only when negative_temperature is greater than
+  or equal to warning_threshold.
+
+FINAL CHECK:
+- Resolve every supplied validation issue.
+- Do not preserve a score of 20 or higher when no genuine negative evidence
+  exists.
+- Do not add emotions or evidence merely to make an incorrect score pass.
 - Return only valid JSON matching the supplied schema.
 - Return no markdown, reasoning trace or additional commentary.
 """.strip()
@@ -237,11 +323,17 @@ class NegativityDetectionAgent:
     """
     Semantic AI negativity detector.
 
-    The first AI pass performs the contextual analysis. A second AI pass
-    independently reviews the result for semantic consistency.
+    Processing stages:
 
-    Python performs schema validation, score normalisation, fixed score-to-level
-    mapping, warning-threshold evaluation and evidence verification.
+    1. Initial contextual analysis.
+    2. Independent semantic consistency review.
+    3. Python normalisation and strict schema validation.
+    4. One focused AI repair attempt only when validation fails.
+    5. Final fail-closed validation.
+
+    Python does not classify conversation language and does not use a negative
+    keyword list. It performs range normalisation, score-to-level mapping,
+    warning evaluation, evidence verification and structural validation.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -298,6 +390,7 @@ class NegativityDetectionAgent:
                 True,
                 "Ollama is reachable and the model is installed.",
             )
+
         except Exception as error:
             return (
                 False,
@@ -308,7 +401,17 @@ class NegativityDetectionAgent:
         self,
         request: NegativityRequest,
     ) -> NegativityAnalysis:
-        """Analyse a conversation and return a validated final result."""
+        """
+        Analyse a conversation and return one validated final result.
+
+        Processing stages:
+
+        1. Initial AI analysis.
+        2. Independent AI review.
+        3. Strict schema validation.
+        4. One focused AI repair when validation fails.
+        5. Final fail-closed validation.
+        """
         if len(request.messages) > self.settings.maximum_allowed_messages:
             raise ValueError(
                 "Too many messages. Maximum allowed: "
@@ -339,6 +442,11 @@ class NegativityDetectionAgent:
 
         recent_messages = request.messages[-max_context_messages:]
 
+        supplied_messages = [
+            item.message.strip()
+            for item in recent_messages
+        ]
+
         payload: dict[str, Any] = {
             "request_id": request_id,
             "conversation_id": conversation_id,
@@ -365,30 +473,76 @@ class NegativityDetectionAgent:
             response_schema=response_schema,
         )
 
-        processing_time_ms = max(
-            0,
-            round((time.perf_counter() - started) * 1000),
-        )
+        reviewed_processing_time_ms = self._elapsed_ms(started)
 
-        normalised = self._normalise(
+        normalised_reviewed = self._normalise(
             raw_data=reviewed_data,
             request_id=request_id,
             conversation_id=conversation_id,
             warning_threshold=warning_threshold,
             analysed_message_count=len(recent_messages),
-            supplied_messages=[
-                item.message.strip()
-                for item in recent_messages
-            ],
-            processing_time_ms=processing_time_ms,
+            supplied_messages=supplied_messages,
+            processing_time_ms=reviewed_processing_time_ms,
         )
 
         try:
-            return NegativityAnalysis.model_validate(normalised)
+            return NegativityAnalysis.model_validate(
+                normalised_reviewed
+            )
+
         except ValidationError as error:
+            # Store JSON-safe details while the exception is in scope.
+            # Python clears exception variables after an except block.
+            initial_validation_issues = self._validation_summary(
+                error
+            )
+
+        repaired_data = self._repair_analysis(
+            payload=payload,
+            invalid_analysis=normalised_reviewed,
+            validation_issues=initial_validation_issues,
+            response_schema=response_schema,
+        )
+
+        repaired_processing_time_ms = self._elapsed_ms(started)
+
+        normalised_repaired = self._normalise(
+            raw_data=repaired_data,
+            request_id=request_id,
+            conversation_id=conversation_id,
+            warning_threshold=warning_threshold,
+            analysed_message_count=len(recent_messages),
+            supplied_messages=supplied_messages,
+            processing_time_ms=repaired_processing_time_ms,
+        )
+
+        try:
+            return NegativityAnalysis.model_validate(
+                normalised_repaired
+            )
+
+        except ValidationError as error:
+            repair_validation_issues = self._validation_summary(
+                error
+            )
+
+            initial_detail = json.dumps(
+                initial_validation_issues,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+            repair_detail = json.dumps(
+                repair_validation_issues,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
             raise AgentOutputError(
-                "The reviewed model output failed schema validation "
-                f"after normalisation: {error}"
+                "The AI output remained inconsistent after one repair "
+                "attempt. "
+                f"Initial validation issues: {initial_detail}. "
+                f"Repair validation issues: {repair_detail}."
             ) from error
 
     def _create_draft_analysis(
@@ -397,7 +551,7 @@ class NegativityDetectionAgent:
         payload: dict[str, Any],
         response_schema: dict[str, Any],
     ) -> dict[str, Any]:
-        """Perform the first semantic conversation analysis."""
+        """Perform the initial semantic conversation analysis."""
         try:
             response: Any = self.client.chat(
                 model=self.settings.model_name,
@@ -425,29 +579,22 @@ class NegativityDetectionAgent:
                     "num_predict": 350,
                 },
             )
+
         except Exception as error:
             raise AgentUnavailableError(
                 f"Unable to call model "
                 f"'{self.settings.model_name}': {error}"
             ) from error
 
-        raw_content = str(
-            response["message"]["content"]
-        ).strip()
-
-        try:
-            raw_data = json.loads(raw_content)
-        except json.JSONDecodeError as error:
-            raise AgentOutputError(
+        return self._parse_model_json(
+            response=response,
+            invalid_json_message=(
                 "The initial model analysis did not return valid JSON."
-            ) from error
-
-        if not isinstance(raw_data, dict):
-            raise AgentOutputError(
+            ),
+            invalid_type_message=(
                 "The initial model analysis must be a JSON object."
-            )
-
-        return raw_data
+            ),
+        )
 
     def _review_analysis(
         self,
@@ -456,7 +603,7 @@ class NegativityDetectionAgent:
         draft_analysis: dict[str, Any],
         response_schema: dict[str, Any],
     ) -> dict[str, Any]:
-        """Perform an independent AI consistency review."""
+        """Perform an independent semantic consistency review."""
         review_payload: dict[str, Any] = {
             "original_conversation": payload["messages"],
             "draft_analysis": draft_analysis,
@@ -489,29 +636,167 @@ class NegativityDetectionAgent:
                     "num_predict": 350,
                 },
             )
+
         except Exception as error:
             raise AgentUnavailableError(
                 "Unable to perform the semantic consistency review: "
                 f"{error}"
             ) from error
 
-        reviewed_content = str(
-            response["message"]["content"]
-        ).strip()
+        return self._parse_model_json(
+            response=response,
+            invalid_json_message=(
+                "The semantic reviewer did not return valid JSON."
+            ),
+            invalid_type_message=(
+                "The semantic reviewer response must be a JSON object."
+            ),
+        )
+
+    def _repair_analysis(
+        self,
+        *,
+        payload: dict[str, Any],
+        invalid_analysis: dict[str, Any],
+        validation_issues: list[dict[str, str]],
+        response_schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Perform one focused AI repair of an inconsistent reviewed result.
+
+        The repair receives the original conversation, the complete invalid
+        analysis and the exact structural validation failures.
+        """
+        repair_payload: dict[str, Any] = {
+            "original_conversation": payload["messages"],
+            "invalid_analysis": invalid_analysis,
+            "validation_issues": validation_issues,
+        }
 
         try:
-            reviewed_data = json.loads(reviewed_content)
-        except json.JSONDecodeError as error:
-            raise AgentOutputError(
-                "The semantic reviewer did not return valid JSON."
-            ) from error
-
-        if not isinstance(reviewed_data, dict):
-            raise AgentOutputError(
-                "The semantic reviewer response must be a JSON object."
+            response: Any = self.client.chat(
+                model=self.settings.model_name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": REPAIR_PROMPT,
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            repair_payload,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    },
+                ],
+                format=response_schema,
+                think=False,
+                keep_alive=self.settings.keep_alive,
+                options={
+                    "temperature": 0,
+                    "top_p": 0.1,
+                    "num_ctx": 4096,
+                    "num_predict": 350,
+                },
             )
 
-        return reviewed_data
+        except Exception as error:
+            raise AgentUnavailableError(
+                "Unable to perform the final consistency repair: "
+                f"{error}"
+            ) from error
+
+        return self._parse_model_json(
+            response=response,
+            invalid_json_message=(
+                "The consistency repair did not return valid JSON."
+            ),
+            invalid_type_message=(
+                "The consistency repair response must be a JSON object."
+            ),
+        )
+
+    @staticmethod
+    def _parse_model_json(
+        *,
+        response: Any,
+        invalid_json_message: str,
+        invalid_type_message: str,
+    ) -> dict[str, Any]:
+        """Extract and validate one JSON object from an Ollama response."""
+        try:
+            raw_content = str(
+                response["message"]["content"]
+            ).strip()
+
+        except (
+            KeyError,
+            TypeError,
+        ) as error:
+            raise AgentOutputError(
+                "The model response omitted message content."
+            ) from error
+
+        try:
+            raw_data = json.loads(raw_content)
+
+        except json.JSONDecodeError as error:
+            raise AgentOutputError(
+                invalid_json_message
+            ) from error
+
+        if not isinstance(raw_data, dict):
+            raise AgentOutputError(
+                invalid_type_message
+            )
+
+        return raw_data
+
+    @staticmethod
+    def _validation_summary(
+        error: ValidationError,
+    ) -> list[dict[str, str]]:
+        """Return JSON-safe details for a Pydantic validation failure."""
+        issues: list[dict[str, str]] = []
+
+        for item in error.errors():
+            location = ".".join(
+                str(part)
+                for part in item.get("loc", ())
+            )
+
+            issues.append(
+                {
+                    "location": location or "analysis",
+                    "message": str(
+                        item.get(
+                            "msg",
+                            "Validation failed.",
+                        )
+                    ),
+                    "type": str(
+                        item.get(
+                            "type",
+                            "validation_error",
+                        )
+                    ),
+                }
+            )
+
+        return issues
+
+    @staticmethod
+    def _elapsed_ms(
+        started: float,
+    ) -> int:
+        """Return non-negative elapsed processing time in milliseconds."""
+        return max(
+            0,
+            round(
+                (time.perf_counter() - started) * 1000
+            ),
+        )
 
     def _normalise(
         self,
@@ -525,63 +810,105 @@ class NegativityDetectionAgent:
         processing_time_ms: int,
     ) -> dict[str, Any]:
         """
-        Validate and normalise the final reviewed AI response.
+        Validate and normalise one AI response.
 
         This method does not perform semantic classification. It validates
-        structure, limits numeric ranges and verifies supplied evidence.
+        structure, limits numeric ranges, derives deterministic output fields
+        and verifies that every evidence excerpt appears in the conversation.
         """
         if not isinstance(raw_data, dict):
             raise AgentOutputError(
-                "The reviewed model response must be a JSON object."
+                "The model response must be a JSON object."
             )
 
         if "negative_temperature" not in raw_data:
             raise AgentOutputError(
-                "The reviewed model response omitted "
-                "negative_temperature."
+                "The model response omitted negative_temperature."
             )
 
         try:
-            score = int(raw_data["negative_temperature"])
-        except (TypeError, ValueError) as error:
+            score = int(
+                raw_data["negative_temperature"]
+            )
+
+        except (
+            TypeError,
+            ValueError,
+        ) as error:
             raise AgentOutputError(
                 "negative_temperature must be an integer."
             ) from error
 
-        score = max(0, min(100, score))
+        score = max(
+            0,
+            min(
+                100,
+                score,
+            ),
+        )
 
-        emotional_state = raw_data.get("emotional_state", [])
+        emotional_state = raw_data.get(
+            "emotional_state",
+            [],
+        )
 
-        if isinstance(emotional_state, str):
-            emotional_state = [emotional_state]
+        if isinstance(
+            emotional_state,
+            str,
+        ):
+            emotional_state = [
+                emotional_state,
+            ]
 
-        if not isinstance(emotional_state, list):
+        if not isinstance(
+            emotional_state,
+            list,
+        ):
             emotional_state = []
 
         normalised_emotional_state: list[str] = []
 
         for item in emotional_state:
-            candidate = str(item).strip()
+            candidate = str(
+                item
+            ).strip()
 
             if (
                 candidate
-                and candidate not in normalised_emotional_state
+                and candidate
+                not in normalised_emotional_state
             ):
-                normalised_emotional_state.append(candidate)
+                normalised_emotional_state.append(
+                    candidate
+                )
 
-        evidence = raw_data.get("evidence", [])
+        evidence = raw_data.get(
+            "evidence",
+            [],
+        )
 
-        if isinstance(evidence, str):
-            evidence = [evidence]
+        if isinstance(
+            evidence,
+            str,
+        ):
+            evidence = [
+                evidence,
+            ]
 
-        if not isinstance(evidence, list):
+        if not isinstance(
+            evidence,
+            list,
+        ):
             evidence = []
 
-        # Keep only exact excerpts that appear in the supplied messages.
         verified_evidence: list[str] = []
 
         for item in evidence:
-            candidate = str(item).strip().strip('"')
+            candidate = (
+                str(item)
+                .strip()
+                .strip('"')
+            )
 
             if not candidate:
                 continue
@@ -595,21 +922,39 @@ class NegativityDetectionAgent:
                 appears_in_conversation
                 and candidate not in verified_evidence
             ):
-                verified_evidence.append(candidate)
+                verified_evidence.append(
+                    candidate
+                )
 
         try:
             confidence = float(
-                raw_data.get("confidence", 0.0)
+                raw_data.get(
+                    "confidence",
+                    0.0,
+                )
             )
-        except (TypeError, ValueError):
+
+        except (
+            TypeError,
+            ValueError,
+        ):
             confidence = 0.0
 
-        confidence = max(0.0, min(1.0, confidence))
+        confidence = max(
+            0.0,
+            min(
+                1.0,
+                confidence,
+            ),
+        )
 
         explanation = str(
             raw_data.get(
                 "explanation",
-                "The supplied conversation was analysed contextually.",
+                (
+                    "The supplied conversation was analysed "
+                    "contextually."
+                ),
             )
         ).strip()
 
@@ -622,13 +967,17 @@ class NegativityDetectionAgent:
             "request_id": request_id,
             "conversation_id": conversation_id,
             "negative_temperature": score,
-            "level": level_from_temperature(score),
+            "level": level_from_temperature(
+                score
+            ),
             "is_negative": score >= 20,
             "emotional_state": normalised_emotional_state,
             "evidence": verified_evidence,
             "explanation": explanation,
             "confidence": confidence,
-            "requires_warning": score >= warning_threshold,
+            "requires_warning": (
+                score >= warning_threshold
+            ),
             "warning_threshold": warning_threshold,
             "analysed_message_count": analysed_message_count,
             "model_name": self.settings.model_name,
