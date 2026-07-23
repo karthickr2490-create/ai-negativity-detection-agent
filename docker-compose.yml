@@ -1,0 +1,45 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      # Keep this private in production or remove the host mapping.
+      - "11434:11434"
+
+  model-init:
+    image: ollama/ollama:latest
+    depends_on:
+      - ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        sleep 5;
+        ollama pull ${MODEL_NAME:-qwen3.5:9b}
+    restart: "no"
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      model-init:
+        condition: service_completed_successfully
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      MODEL_NAME: ${MODEL_NAME:-qwen3.5:9b}
+      KEEP_ALIVE: ${KEEP_ALIVE:-30m}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-180}
+      DEFAULT_WARNING_THRESHOLD: ${DEFAULT_WARNING_THRESHOLD:-40}
+      DEFAULT_MAX_CONTEXT_MESSAGES: ${DEFAULT_MAX_CONTEXT_MESSAGES:-8}
+      MAXIMUM_ALLOWED_MESSAGES: ${MAXIMUM_ALLOWED_MESSAGES:-100}
+      API_KEY: ${API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      WARM_MODEL_ON_STARTUP: ${WARM_MODEL_ON_STARTUP:-false}
+    ports:
+      - "8000:8000"
+
+volumes:
+  ollama_data:

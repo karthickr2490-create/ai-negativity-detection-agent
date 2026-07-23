@@ -1,0 +1,20 @@
+{
+  "request_id": "REQ-1001",
+  "conversation_id": "CONV-CAKE-001",
+  "messages": [
+    {
+      "speaker": "Customer",
+      "message": "I ordered a cream cake, but you served a plain cake."
+    },
+    {
+      "speaker": "Advisor",
+      "message": "I am sorry. Please allow me to understand what happened."
+    },
+    {
+      "speaker": "Customer",
+      "message": "This is completely unacceptable and it has spoiled my mood."
+    }
+  ],
+  "warning_threshold": 40,
+  "max_context_messages": 8
+}
